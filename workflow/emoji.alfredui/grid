@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WF = os.path.dirname(HERE)
@@ -31,42 +32,74 @@ CACHE = os.environ.get("alfred_workflow_cache") or os.path.expanduser(
     "~/Library/Caches/com.runningwithcrayons.Alfred/Workflow Data/com.aliafshany.emoji-picker")
 
 
-def unsupported():
-    """Emoji this Mac draws as the "?" box (newer than its emoji font). Checked once per macOS
-    build by emoji_support.swift (Core Text, LastResort font); the answer is cached."""
+SRC = os.path.join(WF, "emoji_support.swift")
+DATA = os.path.join(WF, "emojis.json")
+
+
+def support_path():
+    """The cached answer for this macOS build, emoji data and checker source."""
     import hashlib
     import platform
-    src = os.path.join(WF, "emoji_support.swift")
-    data = os.path.join(WF, "emojis.json")
-    key = hashlib.sha1(("%s|%s|%s|%s" % (os.uname().version, platform.mac_ver()[0], os.path.getmtime(data),
-                                         os.path.getmtime(src))).encode()).hexdigest()[:12]
-    path = os.path.join(CACHE, "unsupported-%s.txt" % key)
+    key = hashlib.sha1(("%s|%s|%s|%s" % (os.uname().version, platform.mac_ver()[0], os.path.getmtime(DATA),
+                                         os.path.getmtime(SRC))).encode()).hexdigest()[:12]
+    return os.path.join(CACHE, "unsupported-%s.txt" % key)
+
+
+def unsupported():
+    """Emoji this Mac draws as the "?" box (newer than its emoji font). Checked once per macOS
+    build by emoji_support.swift (Core Text, LastResort font); the answer is cached.
+    A cold cache is filled by a detached job (build_support) and the panel shows everything until
+    then. Never compile here: swiftc takes seconds, and Alfred 6.0.5 crashes when a panel closes
+    while one of its scripts is still running."""
+    try:
+        path = support_path()
+    except OSError:
+        return set()
     try:
         with open(path, encoding="utf-8") as f:
             return set(f.read().split("\n"))
     except OSError:
         pass
+    lock = path + ".lock"
+    try:
+        if time.time() - os.path.getmtime(lock) < 300:
+            return set()  # a build is already running
+        os.remove(lock)  # stale
+    except OSError:
+        pass
     try:
         os.makedirs(CACHE, exist_ok=True)
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        subprocess.Popen(["/usr/bin/python3", "-I", os.path.abspath(__file__), "support", path],
+                         cwd=WF, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass  # another script took the lock first
+    return set()
+
+
+def build_support(path):
+    """Detached from the panel: compile emoji_support if needed, cache the "?" list, drop the lock."""
+    try:
         binary = os.path.join(CACHE, "emoji_support")
-        if not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(src):
-            subprocess.run(["/usr/bin/swiftc", "-O", "-o", binary, src], capture_output=True, timeout=120)
-        with open(data, encoding="utf-8") as f:
+        if not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(SRC):
+            subprocess.run(["/usr/bin/swiftc", "-O", "-o", binary, SRC], capture_output=True, timeout=120)
+        with open(DATA, encoding="utf-8") as f:
             entries = json.load(f)["emojis"]
         glyphs = []
         for entry in entries:
             glyphs += [entry["e"]] + list(entry.get("t") or [])
         r = subprocess.run([binary], input="\n".join(glyphs).encode("utf-8"), capture_output=True, timeout=60)
-        if r.returncode != 0:
-            return set()
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(r.stdout.decode("utf-8").strip())
-        os.replace(tmp, path)
-        with open(path, encoding="utf-8") as f:
-            return set(f.read().split("\n"))
-    except Exception:  # never break the panel over this
-        return set()
+        if r.returncode == 0:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(r.stdout.decode("utf-8").strip())
+            os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(path + ".lock")
+        except OSError:
+            pass
 TINT = "#8080802E"
 PIN_TINT = "#F2B53A4D"  # pins get an amber tint so the pin group is visible
 
@@ -169,4 +202,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["support"]:
+        build_support(sys.argv[2])
+    else:
+        main()
